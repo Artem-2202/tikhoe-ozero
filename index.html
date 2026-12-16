@@ -23,43 +23,51 @@
 (async()=>{
  const $=s=>document.getElementById(s);
  const say=(status,detail='')=>{$('status').textContent=status;$('detail').textContent=detail};
- const fragment = location.hash.slice(1);
- const match = /^k=([A-Za-z0-9_-]{43})$/.exec(fragment);
+ const match=/^k=([A-Za-z0-9_-]{43})$/.exec(location.hash.slice(1));
  if(!match){say('Книга доступна по секретной ссылке.','Попросите автора прислать полную ссылку.');return}
  if(!window.isSecureContext||!crypto.subtle){say('Не удалось открыть книгу.','Откройте ссылку HTTPS в современном браузере.');return}
  const b64=raw=>Uint8Array.from(atob(raw.replace(/-/g,'+').replace(/_/g,'/')+'='.repeat((4-raw.length%4)%4)),c=>c.charCodeAt(0));
- try {
-  say('Открываем книгу…','При первом открытии загружаются иллюстрации.');
-  const manifestResponse=await fetch('./book.json', {referrerPolicy:'no-referrer',cache:'no-cache'});
-  if(!manifestResponse.ok)throw Error('manifest');
-  const data=await manifestResponse.json();
-  if(data.version!==1||!Array.isArray(data.parts)||data.parts.length<1)throw Error('manifest');
-  const key=await crypto.subtle.importKey('raw',b64(match[1]),{name:'AES-GCM'},false,['decrypt']);
-  const chunks=await Promise.all(data.parts.map(async(part)=>{
-   if(!/^book-[0-9]+\.bin$/.test(part))throw Error('manifest');
-   const res=await fetch('./'+part,{referrerPolicy:'no-referrer'});
-   if(!res.ok)throw Error('download');
-   const bytes=new Uint8Array(await res.arrayBuffer());
-   $('progress').hidden=false;
-   $('progress').value+=1/data.parts.length;
-   return bytes;
-  }));
-  const enc=new Uint8Array(chunks.reduce((n,x)=>n+x.length,0));
-  let offset=0;for(const c of chunks){enc.set(c,offset);offset+=c.length}
+ let key;
+ const cache=new Map();
+ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+ async function getEncrypted(name){
+  let error;
+  for(let attempt=0;attempt<3;attempt++){
+   const controller=new AbortController();
+   const timeout=setTimeout(()=>controller.abort(),25000);
+   try{
+    const response=await fetch(new URL(name,location.href),{signal:controller.signal,referrerPolicy:'no-referrer',cache:attempt?'reload':'default'});
+    if(!response.ok)throw Error('HTTP '+response.status);
+    const encrypted=new Uint8Array(await response.arrayBuffer());
+    if(encrypted.length<29)throw Error('Incomplete file');
+    return await crypto.subtle.decrypt({name:'AES-GCM',iv:encrypted.slice(0,12),additionalData:new TextEncoder().encode(name)},key,encrypted.slice(12));
+   }catch(e){error=e;if(e.name==='OperationError')throw e;}
+   finally{clearTimeout(timeout)}
+   if(attempt<2)await sleep(300*(attempt+1));
+  }
+  throw error||Error('Download failed');
+ }
+ // The private book frame can request only individually encrypted photographs and textures.
+ window.bookMediaV3=name=>{
+  if(!/^media-v3-[0-9]{2}\.bin$/.test(name))return Promise.reject(Error('Unknown media'));
+  if(cache.has(name))return cache.get(name);
+  const task=getEncrypted(name).then(bytes=>URL.createObjectURL(new Blob([bytes],{type:'image/jpeg'}))).catch(e=>{cache.delete(name);throw e});
+  cache.set(name,task);return task;
+ };
+ try{
+  say('Открываем книгу…','Сначала загружается текст. Иллюстрации появятся по мере чтения.');
+  $('progress').hidden=false;$('progress').removeAttribute('value');
+  key=await crypto.subtle.importKey('raw',b64(match[1]),{name:'AES-GCM'},false,['decrypt']);
+  const plain=await getEncrypted('reader-v3.bin');
   say('Перелистываем к обложке…');
-  const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:b64(data.iv)},key,enc);
-  const html=new Blob([plain],{type:'text/html;charset=utf-8'});
-  const bookUrl=URL.createObjectURL(html);
-  const frame=document.createElement('iframe');
-  frame.title='Тихое озеро — электронная книга';
-  frame.referrerPolicy='no-referrer';
-  frame.src=bookUrl;
+  const bookUrl=URL.createObjectURL(new Blob([plain],{type:'text/html;charset=utf-8'}));
+  const frame=document.createElement('iframe');frame.title='Тихое озеро — электронная книга';frame.referrerPolicy='no-referrer';frame.src=bookUrl;
   frame.addEventListener('load',()=>{$('gate').hidden=true;},{once:true});
   document.body.append(frame);
  }catch(e){
   $('progress').hidden=true;
-  if(e.name==='OperationError'){say('Секретная ссылка недействительна.','Проверьте, что скопировали её полностью.');}
-  else {say('Книга пока не загрузилась.','Проверьте интернет-соединение и повторите попытку.');$('retry').hidden=false;$('retry').onclick=()=>location.reload();}
+  if(e.name==='OperationError'){say('Не удалось расшифровать книгу.','Проверьте, что ссылка скопирована полностью.');}
+  else {say('Книга пока не загрузилась.','Проверьте интернет и нажмите «Попробовать ещё раз».');$('retry').hidden=false;$('retry').onclick=()=>location.reload();}
  }
 })();
 </script>
